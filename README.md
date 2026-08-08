@@ -1,9 +1,9 @@
 # FlexKV: Adaptive Multi-Precision PagedAttention Engine
 
-[![PyTorch](https://img.shields.io/badge/PyTorch-2.x_Nightly-EE4C2C?logo=pytorch)](https://pytorch.org/)
-[![Triton](https://img.shields.io/badge/Triton-Custom_Kernels-000000?logo=nvidia)](https://github.com/triton-lang/triton)
-[![CUDA](https://img.shields.io/badge/CUDA-12.8%2B%20%2F%20sm__120-76B900?logo=nvidia)](https://developer.nvidia.com/cuda-toolkit)
-[![License](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
+
+
+
 
 **FlexKV** is a lightweight, high-throughput Large Language Model (LLM) inference memory engine. It addresses the fundamental bottleneck of LLM serving—**VRAM saturation during long-context decoding**—by combining **Paged Virtual Memory Allocation** with **Dynamic Multi-Precision KV Cache Tiering** and **Fused Triton Kernels**.
 
@@ -23,72 +23,95 @@ In autoregressive generation, storing Key and Value tensors ($K$ and $V$) for hi
 
 FlexKV introduces a **Dual-Tier Dynamic KV Cache Memory Architecture** powered by virtual memory paging and fused Triton decoding kernels:
 
-
-````
-
 ```
-                  +---------------------------------------+
-                  |       Sequence Token Stream           |
-                  +---------------------------------------+
-                                      |
-       +------------------------------+------------------------------+
-       |                                                             |
-       v                                                             v
+                      +-----------------------+
+                      | Sequence Token Stream |
+                      +-----------------------+
+                                  |
+                +-----------------+-----------------+
+                |                                   |
+                v                                   v
+     +-----------------------+           +-----------------------+
+     |    Hot Tier (BF16)    |           |    Cold Tier (FP8)    |
+     | Recent Tokens & Sinks |           |  Historical Context   |
+     +-----------------------+           +-----------------------+
+                |                                   |
+                +-----------------+-----------------+
+                                  |
+                                  v
+                  +-------------------------------+
+                  | Logical-to-Physical Page Table|
+                  +-------------------------------+
+                                  |
+                                  v
+                  +-------------------------------+
+                  |  Fused Triton Kernel          |
+                  |  - Online Softmax             |
+                  |  - Inline FP8 Dequantization  |
+                  +-------------------------------+
 
+Core Architecture Principles:
 ```
 
-+-----------------------+                                     +-----------------------+ |   Hot Tier (BF16)     |                                     |   Cold Tier (FP8)     | | Recent Tokens & Sinks |                                     |  Historical Context   | +-----------------------+                                     +-----------------------+ |                                                             | +------------------------------+------------------------------+ | v +-----------------------------------------------+ |        Logical-to-Physical Page Table         | +-----------------------------------------------+ | v +-----------------------------------------------+ |  Fused Triton Kernel: Online Softmax          | |  + Inline On-the-Fly FP8 Dequantization      | +-----------------------------------------------+
+- **Paged Memory Virtualization:** Divides physical GPU VRAM into fixed-size physical blocks (e.g., 16 tokens/block). Physical blocks are allocated non-contiguously on demand, completely eliminating external fragmentation.
+- **Asymmetric Multi-Precision Tiering:**
+  - **Hot Pool (BF16/FP16):** Stays in full precision for recent tokens (sliding window) and attention sinks, preserving exact floating-point accuracy where the model needs it most.
+  - **Cold Pool (FP8** **`e4m3fn`****):** As the sequence grows, older historical context blocks are dynamically quantized to FP8 with per-head/per-block scale factors, reducing memory footprint by **\~50%**.
+- **Fused Triton PagedAttention Kernel:** Single-pass Triton decode kernel that reads logical page tables, fetches non-contiguous BF16 and FP8 physical memory blocks, and performs online dequantization during matrix-vector multiply inside GPU registers.
 
-````
+## 📊 Performance Benchmarks (NVIDIA RTX 5090)
 
-### Core Architecture Principles:
+Evaluated across single-token decoding iterations at batch size 16 ($16\times128$ heads, $D\_{head}=128$):
 
-* **Paged Memory Virtualization:** Divides physical GPU VRAM into fixed-size physical blocks (e.g., 16 tokens/block). Physical blocks are allocated non-contiguously on demand, completely eliminating external fragmentation.
-* **Asymmetric Multi-Precision Tiering:**
-  * **Hot Pool (BF16/FP16):** Stays in full precision for recent tokens (sliding window) and attention sinks, preserving exact floating-point accuracy where the model needs it most.
-  * **Cold Pool (FP8 `e4m3fn`):** As the sequence grows, older historical context blocks are dynamically quantized to FP8 with per-head/per-block scale factors, reducing memory footprint by **~50%**.
-* **Fused Triton PagedAttention Kernel:** Single-pass Triton decode kernel that reads logical page tables, fetches non-contiguous BF16 and FP8 physical memory blocks, and performs online dequantization during matrix-vector multiply inside GPU registers.
-
----
+| **Context Length** | **Mode**              | **Latency (ms)** | **Throughput (tok/s)** | **Peak VRAM (MB)** |
+| ------------------ | --------------------- | ---------------- | ---------------------- | ------------------ |
+| **1024**           | Naive PyTorch Unpaged | 0.10 ms          | 159,391.2              | 162.1 MB           |
+| **1024**           | Paged (BF16 Only)     | 0.13 ms          | 126,456.4              | 160.3 MB           |
+| **1024**           | FlexKV (BF16 + FP8)   | 0.13 ms          | 127,071.2              | 224.4 MB           |
+| **4096**           | Naive PyTorch Unpaged | 0.35 ms          | 45,516.1               | 552.1 MB           |
+| **4096**           | Paged (BF16 Only)     | 0.49 ms          | 32,752.8               | 544.3 MB           |
+| **4096**           | FlexKV (BF16 + FP8)   | 0.49 ms          | 32,784.5               | 800.8 MB           |
+| **8192**           | Naive PyTorch Unpaged | 0.68 ms          | 23,509.9               | 1072.1 MB          |
+| **8192**           | Paged (BF16 Only)     | 0.97 ms          | 16,506.2               | 1056.3 MB          |
+| **8192**           | FlexKV (BF16 + FP8)   | 0.97 ms          | 16,474.0               | 1569.3 MB          |
 
 ## 🌟 Key Features
 
-| Feature | Description | Benefit |
-| :--- | :--- | :--- |
-| **Virtual Paged Allocator** | Non-contiguous block allocation with logical-to-physical address translation (`BlockTable`). | Near-zero VRAM fragmentation under bursty workloads. |
-| **Dynamic Tier Demotion** | Automatic hot-to-cold block eviction policies in continuous batch scheduler (`Scheduler`). | Expands maximum concurrent serving batch size by up to 2x. |
-| **Fused Triton Decoding Kernel** | Custom Triton kernel with inline FP8 dequantization during online softmax calculation. | Maximizes GPU tensor bandwidth without global memory materialization overhead. |
-| **Blackwell Architecture Ready** | Tested and verified on **NVIDIA GeForce RTX 5090 (`sm_120`)** and Hopper (`sm_90`). | Supports latest generation CUDA 12.8+ / PyTorch Nightly runtimes. |
-
----
+| **Feature**                      | **Description**                                                                              | **Benefit**                                                                    |
+| -------------------------------- | -------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------ |
+| **Virtual Paged Allocator**      | Non-contiguous block allocation with logical-to-physical address translation (`BlockTable`). | Near-zero VRAM fragmentation under bursty workloads.                           |
+| **Dynamic Tier Demotion**        | Automatic hot-to-cold block eviction policies in continuous batch scheduler (`Scheduler`).   | Expands maximum concurrent serving batch size by up to 2x.                     |
+| **Fused Triton Decoding Kernel** | Custom Triton kernel with inline FP8 dequantization during online softmax calculation.       | Maximizes GPU tensor bandwidth without global memory materialization overhead. |
+| **Radix Tree Prefix Caching**    | Hierarchical prompt block hashing for prefix reuse across multi-turn agent conversations.    | Skips redundant prefill processing on shared system prompts.                   |
+| **Blackwell Architecture Ready** | Tested and verified on **NVIDIA GeForce RTX 5090 (****`sm_120`****)** and Hopper (`sm_90`).  | Supports latest generation CUDA 12.8+ / PyTorch Nightly runtimes.              |
 
 ## 🎯 Ideal Use Cases
 
 FlexKV is specifically engineered for scenarios where memory bandwidth or capacity limits LLM serving throughput:
 
 1. **Long-Context RAG & Document QA:** Processing documents with 16K–128K context lengths where historical context can be compressed to FP8 without impacting target answer retrieval.
-2. **Multi-Turn Agentic Workflows:** Autonomous agents executing multi-step reasoning over long conversation histories.
+2. **Multi-Turn Agentic Workflows:** Autonomous agents executing multi-step reasoning over long conversation histories using Radix prefix caching.
 3. **Consumer & Edge GPU Serving:** Serving medium-to-large models on 16 GB–32 GB VRAM cards (e.g., RTX 4090 / RTX 5090 / L4) where VRAM constraints cap concurrency.
-
----
 
 ## 🛠️ Installation & Setup
 
 ### Prerequisites
-* **OS:** Linux (Ubuntu 22.04 / 24.04 / 26.04 or WSL2)
-* **GPU:** NVIDIA Ampere (`sm_80`), Ada Lovelace (`sm_89`), Hopper (`sm_90`), or Blackwell (`sm_120`)
-* **Python:** `>= 3.11`
-* **CUDA Toolkit:** `>= 12.4` (Use CUDA 12.8+ for Blackwell/RTX 5090)
+
+- **OS:** Linux (Ubuntu 22.04 / 24.04 / 26.04 or WSL2)
+- **GPU:** NVIDIA Ampere (`sm_80`), Ada Lovelace (`sm_89`), Hopper (`sm_90`), or Blackwell (`sm_120`)
+- **Python:** `>= 3.11`
+- **CUDA Toolkit:** `>= 12.4` (Use CUDA 12.8+ for Blackwell/RTX 5090)
 
 ### Quick Setup
 
 1. **Clone the Repository:**
-   ```bash
-   git clone [https://github.com/your-username/flex_kv.git](https://github.com/your-username/flex_kv.git)
+
+   Bash
+   ```
+   git clone [https://github.com/amitb-gpu/flex_kv.git](https://github.com/amitb-gpu/flex_kv.git)
    cd flex_kv
 
-````
-
+   ```
 2. **Create Conda Environment:**
 
    Bash
@@ -118,9 +141,9 @@ FlexKV is specifically engineered for scenarios where memory bandwidth or capaci
 
    ```
 
-## 🚀 Quickstart & Demo
+## 🚀 Quickstart & Benchmarks
 
-Run the end-to-end continuous batching demo script to verify execution and view active block tiering in real time:
+Run the end-to-end continuous batching demo script:
 
 Bash
 
@@ -129,24 +152,12 @@ python scripts/run_demo.py
 
 ```
 
-### Expected Output:
+Run the automated throughput and VRAM benchmark suite:
 
-Plaintext
+Bash
 
 ```
-============================================================
-🚀 Initializing FlexKV Engine on NVIDIA GeForce RTX 5090
-============================================================
-Queued 4 sequences into scheduler queue.
-
-Step 01 | Active Seqs: 4 | BF16 Hot Blocks: 8/32 | FP8 Cold Blocks: 13/32
-Step 05 | Active Seqs: 4 | BF16 Hot Blocks: 8/32 | FP8 Cold Blocks: 17/32
-Step 10 | Active Seqs: 4 | BF16 Hot Blocks: 8/32 | FP8 Cold Blocks: 17/32
-Step 15 | Active Seqs: 4 | BF16 Hot Blocks: 8/32 | FP8 Cold Blocks: 17/32
-Step 20 | Active Seqs: 4 | BF16 Hot Blocks: 8/32 | FP8 Cold Blocks: 21/32
-------------------------------------------------------------
-✅ Finished execution in 389.84 ms across 21 decode iterations.
-============================================================
+python benchmarks/benchmark_throughput.py
 
 ```
 
@@ -227,7 +238,8 @@ flex_kv/
 │   └── flex_kv/
 │       ├── memory/
 │       │   ├── block_allocator.py  # Physical block allocator & ref counting
-│       │   └── kv_pool.py          # Pre-allocated Hot (BF16) & Cold (FP8) VRAM pool
+│       │   ├── kv_pool.py          # Pre-allocated Hot (BF16) & Cold (FP8) VRAM pool
+│       │   └── radix_tree.py       # Radix Tree for prompt prefix caching
 │       ├── kernels/
 │       │   ├── triton_paged_attn.py# Fused Triton PagedAttention kernel
 │       │   └── paged_attention.py  # Python launcher API for Triton kernel
@@ -235,6 +247,7 @@ flex_kv/
 │       │   ├── sequence.py         # Sequence metadata & logical page table mapping
 │       │   └── scheduler.py        # Continuous batching scheduler & tier eviction
 │       └── utils/
+├── benchmarks/                     # Performance and memory evaluation scripts
 ├── scripts/
 │   └── run_demo.py                 # End-to-end execution script
 ├── tests/                          # PyTest numerical and behavioral unit tests
@@ -246,7 +259,6 @@ flex_kv/
 ## 🗺️ Roadmap & Future Developments
 
 - [ ] **INT4 Block-Wise Quantization:** Add sub-byte INT4 quantization for cold storage tier.
-- [ ] **Radix Tree Prefix Caching:** Implement prefix hashing for shared prompt context across multi-turn requests.
 - [ ] **Speculative Decoding Support:** Integration with small draft models for accelerated parallel token proposals.
 
 ## 📄 License
