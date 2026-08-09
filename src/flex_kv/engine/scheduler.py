@@ -12,10 +12,7 @@ logger = logging.getLogger(__name__)
 
 
 class Scheduler:
-    """Manages active sequence queues, VRAM page allocations, and tier transitions.
-
-    Thread-safe and guarded against VRAM leaks and out-of-bounds kernel writes.
-    """
+    """Manages active sequence queues, VRAM page allocations, and tier transitions."""
 
     def __init__(
         self,
@@ -38,9 +35,7 @@ class Scheduler:
             self.waiting.append(seq)
 
     def schedule(self, tokens_to_generate: int = 1) -> Tuple[List[Sequence], bool]:
-        """Schedules the next batch of sequences, allocating and offloading blocks safely."""
         with self._lock:
-            # 1. Promote WAITING sequences to RUNNING if hot memory permits
             while self.waiting:
                 seq = self.waiting[0]
                 needed_blocks = seq.num_blocks
@@ -55,7 +50,6 @@ class Scheduler:
                 else:
                     break
 
-            # 2. Predictive Allocation: Ensure blocks are available for incoming step
             for seq in self.running:
                 predicted_total_tokens = seq.total_tokens + tokens_to_generate
                 required_blocks = (predicted_total_tokens + seq.block_size - 1) // seq.block_size
@@ -80,7 +74,6 @@ class Scheduler:
 
                 self._apply_tiering_policy(seq)
 
-            # 3. Clean up finished sequences
             active_batch = []
             new_running = []
             for seq in self.running:
@@ -95,7 +88,6 @@ class Scheduler:
             return active_batch, is_prefill
 
     def _apply_tiering_policy(self, seq: Sequence) -> None:
-        """Compresses and offloads old hot blocks to the cold tier if limits are exceeded."""
         if self.cold_allocator is None:
             return
 
@@ -105,7 +97,6 @@ class Scheduler:
             ]
             active_logical_idx = len(seq.logical_block_table) - 1 if seq.logical_block_table else -1
 
-            # Candidates eligible for demotion (excludes active block)
             eligible_candidates = [
                 idx for idx in all_hot_indices if idx != active_logical_idx
             ]
@@ -131,7 +122,6 @@ class Scheduler:
                     raise e
 
     def _compress_oldest_hot_block(self, seq: Sequence) -> None:
-        """Evicts oldest hot block to cold storage to free space for incoming tokens."""
         if not self.cold_allocator or self.cold_allocator.num_free_blocks == 0:
             return
 
@@ -153,7 +143,6 @@ class Scheduler:
                     break
 
     def _free_sequence(self, seq: Sequence) -> None:
-        """Frees all physical blocks mapped to a sequence."""
         with self._lock:
             for logical_idx, tier in list(seq.block_tiers.items()):
                 physical_id = seq.logical_block_table[logical_idx]
