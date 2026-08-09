@@ -1,0 +1,40 @@
+name: FlexKV CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  test-and-lint:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: 'pip'
+
+      - name: Install Linting & Testing Tools
+        run: |
+          python -m pip install --upgrade pip
+          pip install ruff pytest
+
+      - name: Code Linting & Style Checks
+        run: |
+          ruff check . --select=E9,F63,F7,F82 --show-source
+          ruff check . --exit-zero
+
+      - name: Install Dependencies
+        run: |
+          pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cpu
+          pip install triton
+          pip install -e .
+
+      - name: Run PyTest Unit Tests
+        run: |
+          pytest tests/ -k "not cuda" -v
