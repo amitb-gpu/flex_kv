@@ -1,4 +1,4 @@
-"""End-to-End Execution Demo for FlexKV Engine."""
+"""End-to-End Demo Script for FlexKV Continuous Batching Engine."""
 
 import torch
 import time
@@ -10,18 +10,15 @@ from flex_kv.kernels.paged_attention import paged_attention_decode
 
 
 def run_flexkv_demo():
-    print("=" * 60)
-    print("🚀 Initializing FlexKV Engine on NVIDIA GeForce RTX 5090")
-    print("=" * 60)
+    print("=" * 80)
+    print("⚡ FlexKV Engine: Continuous Batching & Dynamic Tiering Demo")
+    print("=" * 80)
 
-    # System parameters
-    num_seqs = 4
-    num_heads = 16
-    head_dim = 128
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    num_heads = 8
+    head_dim = 64
     block_size = 16
-    device = "cuda"
 
-    # Allocators: 32 Hot Blocks (BF16), 32 Cold Blocks (FP8)
     hot_allocator = BlockAllocator(num_blocks=32, block_size=block_size)
     cold_allocator = BlockAllocator(num_blocks=32, block_size=block_size)
 
@@ -38,49 +35,41 @@ def run_flexkv_demo():
         hot_allocator=hot_allocator,
         cold_allocator=cold_allocator,
         kv_pool=kv_pool,
-        max_hot_blocks_per_seq=2,  # Keep newest 2 blocks in BF16, quantize older to FP8
+        max_hot_blocks_per_seq=2,
     )
 
-    # 1. Create incoming sequences with varying prompt lengths
-    prompts = [
-        list(range(64)),   # 4 blocks
-        list(range(128)),  # 8 blocks
-        list(range(96)),   # 6 blocks
-        list(range(48)),   # 3 blocks
+    sequences = [
+        Sequence(seq_id=0, prompt_token_ids=list(range(64)), max_tokens=32, block_size=block_size),
+        Sequence(seq_id=1, prompt_token_ids=list(range(48)), max_tokens=32, block_size=block_size),
+        Sequence(seq_id=2, prompt_token_ids=list(range(32)), max_tokens=32, block_size=block_size),
+        Sequence(seq_id=3, prompt_token_ids=list(range(80)), max_tokens=32, block_size=block_size),
     ]
 
-    for i, p in enumerate(prompts):
-        seq = Sequence(seq_id=i, prompt_token_ids=p, max_tokens=20, block_size=block_size)
+    for seq in sequences:
         scheduler.add_sequence(seq)
 
-    print(f"Queued {len(prompts)} sequences into scheduler queue.\n")
-
-    # 2. Continuous Decoding Loop
     step = 0
-    start_time = time.perf_counter()
+    print("\nStarting Continuous Generation Loop...\n")
 
-    while scheduler.running or scheduler.waiting:
-        step += 1
+    while True:
         active_batch, is_prefill = scheduler.schedule()
-
         if not active_batch:
+            print("\nAll sequences completed successfully!")
             break
 
-        # Simulate generating a dummy Query vector for each active sequence
+        step += 1
         batch_size = len(active_batch)
-        query = torch.randn((batch_size, num_heads, head_dim), dtype=torch.float16, device=device)
 
-        # Build execution page tables and sequence length tensors for Triton kernel
-        max_blocks_in_batch = max(s.num_blocks for s in active_batch)
+        max_blocks_in_batch = max(len(seq.logical_block_table) for seq in active_batch)
         block_tables = torch.zeros((batch_size, max_blocks_in_batch), dtype=torch.int32, device=device)
-        seq_lens = torch.zeros(batch_size, dtype=torch.int32, device=device)
+        seq_lens = torch.zeros((batch_size,), dtype=torch.int32, device=device)
 
         for idx, seq in enumerate(active_batch):
             seq_lens[idx] = seq.total_tokens
             for b_idx, phys_id in enumerate(seq.logical_block_table):
                 block_tables[idx, b_idx] = phys_id
 
-        # Execute Triton PagedAttention kernel pass (hybrid Hot BF16 + Cold FP8)
+        query = torch.randn((batch_size, num_heads, head_dim), dtype=torch.bfloat16, device=device)
         _ = paged_attention_decode(
             query=query,
             k_cache=kv_pool.hot_k_cache,
@@ -89,23 +78,18 @@ def run_flexkv_demo():
             seq_lens=seq_lens,
         )
 
-        # Append dummy output tokens to advance generation
         for seq in active_batch:
-            seq.append_token(token_id=100)
+            seq.append_output_token(100 + step)
 
-        # Telemetry logging every 5 steps
         if step % 5 == 0 or step == 1:
-            hot_allocated = hot_allocator.num_allocated_blocks
-            cold_allocated = cold_allocator.num_allocated_blocks
+            hot_used = 32 - hot_allocator.num_free_blocks
+            cold_used = 32 - cold_allocator.num_free_blocks
             print(
-                f"Step {step:02d} | Active Seqs: {batch_size} | "
-                f"BF16 Hot Blocks: {hot_allocated}/32 | FP8 Cold Blocks: {cold_allocated}/32"
+                f"Step {step:<2} | Active Seqs: {batch_size} | "
+                f"BF16 Hot Blocks: {hot_used}/32 | FP8 Cold Blocks: {cold_used}/32"
             )
 
-    elapsed = (time.perf_counter() - start_time) * 1000
-    print("-" * 60)
-    print(f"✅ Finished execution in {elapsed:.2f} ms across {step} decode iterations.")
-    print("=" * 60)
+    print("=" * 80)
 
 
 if __name__ == "__main__":
