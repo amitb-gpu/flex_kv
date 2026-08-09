@@ -100,21 +100,22 @@ class Scheduler:
             return
 
         with self._lock:
-            hot_logical_indices = [
+            all_hot_indices = [
                 idx for idx, tier in seq.block_tiers.items() if tier == "hot"
             ]
+            active_logical_idx = len(seq.logical_block_table) - 1 if seq.logical_block_table else -1
 
-            # Protect active block (last index) from being demoted
-            if len(seq.logical_block_table) > 0:
-                active_logical_idx = len(seq.logical_block_table) - 1
-                if active_logical_idx in hot_logical_indices:
-                    hot_logical_indices.remove(active_logical_idx)
+            # Candidates eligible for demotion (excludes active block)
+            eligible_candidates = [
+                idx for idx in all_hot_indices if idx != active_logical_idx
+            ]
 
-            while len(hot_logical_indices) > self.max_hot_blocks_per_seq:
+            while len(all_hot_indices) > self.max_hot_blocks_per_seq and eligible_candidates:
                 if self.cold_allocator.num_free_blocks == 0:
                     break
 
-                oldest_logical_idx = hot_logical_indices.pop(0)
+                oldest_logical_idx = eligible_candidates.pop(0)
+                all_hot_indices.remove(oldest_logical_idx)
                 old_hot_physical_id = seq.logical_block_table[oldest_logical_idx]
 
                 cold_physical_id = self.cold_allocator.allocate()
@@ -135,7 +136,7 @@ class Scheduler:
             return
 
         with self._lock:
-            active_logical_idx = len(seq.logical_block_table) - 1
+            active_logical_idx = len(seq.logical_block_table) - 1 if seq.logical_block_table else -1
 
             for idx, tier in list(seq.block_tiers.items()):
                 if tier == "hot" and idx != active_logical_idx:
