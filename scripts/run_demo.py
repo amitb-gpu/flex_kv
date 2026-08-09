@@ -79,7 +79,7 @@ def run_flexkv_demo():
         )
 
         for seq in active_batch:
-            seq.append_output_token(100 + step)
+            seq.append_token(100 + step)
 
         if step % 5 == 0 or step == 1:
             hot_used = 32 - hot_allocator.num_free_blocks
