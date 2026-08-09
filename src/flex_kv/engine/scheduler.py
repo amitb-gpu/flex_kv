@@ -36,6 +36,7 @@ class Scheduler:
 
     def schedule(self, tokens_to_generate: int = 1) -> Tuple[List[Sequence], bool]:
         with self._lock:
+            # 1. Promote WAITING sequences to RUNNING if hot memory permits
             while self.waiting:
                 seq = self.waiting[0]
                 needed_blocks = seq.num_blocks
@@ -50,27 +51,30 @@ class Scheduler:
                 else:
                     break
 
+            # 2. Predictive Allocation for Decoding Steps
             for seq in self.running:
-                predicted_total_tokens = seq.total_tokens + tokens_to_generate
-                required_blocks = (predicted_total_tokens + seq.block_size - 1) // seq.block_size
-                current_allocated_blocks = len(seq.logical_block_table)
+                # Only predict extra tokens if the sequence has already finished prefill
+                if len(seq.output_token_ids) > 0:
+                    predicted_total_tokens = seq.total_tokens + tokens_to_generate
+                    required_blocks = (predicted_total_tokens + seq.block_size - 1) // seq.block_size
+                    current_allocated_blocks = len(seq.logical_block_table)
 
-                if required_blocks > current_allocated_blocks:
-                    blocks_to_add = required_blocks - current_allocated_blocks
-                    for _ in range(blocks_to_add):
-                        if self.hot_allocator.num_free_blocks > 0:
-                            new_block = self.hot_allocator.allocate()
-                            seq.add_block(new_block, tier="hot")
-                        else:
-                            self._compress_oldest_hot_block(seq)
+                    if required_blocks > current_allocated_blocks:
+                        blocks_to_add = required_blocks - current_allocated_blocks
+                        for _ in range(blocks_to_add):
                             if self.hot_allocator.num_free_blocks > 0:
                                 new_block = self.hot_allocator.allocate()
                                 seq.add_block(new_block, tier="hot")
                             else:
-                                raise RuntimeError(
-                                    f"OOM: Failed to allocate hot block for sequence {seq.seq_id} "
-                                    f"even after compression."
-                                )
+                                self._compress_oldest_hot_block(seq)
+                                if self.hot_allocator.num_free_blocks > 0:
+                                    new_block = self.hot_allocator.allocate()
+                                    seq.add_block(new_block, tier="hot")
+                                else:
+                                    raise RuntimeError(
+                                        f"OOM: Failed to allocate hot block for sequence {seq.seq_id} "
+                                        f"even after compression."
+                                    )
 
                 self._apply_tiering_policy(seq)
 
